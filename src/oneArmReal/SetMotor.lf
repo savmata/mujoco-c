@@ -1,0 +1,20 @@
+/*
+* Forwards the latest planned position to the main reactor at a fixed
+* rate, decoupling the control-loop period from whatever rate upstream
+* reactors happen to produce values at.
+*/
+target Python
+
+reactor SetMotor(period = 100 ms) {
+  input motor
+  output command
+  state last_motor = 0.0
+
+  timer t(0, period)
+  reaction(motor) {=
+    self.last_motor = motor.value
+  =}
+  reaction(t) -> command {=
+    command.set(self.last_motor)
+  =}
+}

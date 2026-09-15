@@ -1,0 +1,28 @@
+/*
+* Centralized program that controls two real Interbotix ViperX 300s arms
+* via the interbotix_xs_sdk ROS2 driver, using the exact same control stack
+* as OneArmController.lf (see ArmController.lf), instantiated once per arm.
+*
+* ROS2 services for both arms must already be running, each under its own
+* robot_name namespace, e.g.:
+*   ros2 launch interbotix_xsarm_control xsarm_control.launch.py \
+*       robot_model:=vx300s robot_name:=left
+*   ros2 launch interbotix_xsarm_control xsarm_control.launch.py \
+*       robot_model:=vx300s robot_name:=right
+* (run on the same machine, or bridged onto the same ROS2 domain if the
+* arms are driven from separate machines). Adjust left_robot_name /
+* right_robot_name below to match whatever robot_name:= you actually launch
+* with.
+*/
+target Python
+
+import ArmController from "ArmController.lf"
+
+main reactor TwoArmController(left_robot_name="left", right_robot_name="right") {
+  left = new ArmController(robot_name=left_robot_name)
+  right = new ArmController(robot_name=right_robot_name)
+
+  reaction(startup) {=
+    print("*** Two-arm vx300s control loop starting. Ctrl+C to quit.")
+  =}
+}

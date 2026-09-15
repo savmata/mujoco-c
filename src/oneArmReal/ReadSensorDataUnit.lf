@@ -1,0 +1,27 @@
+/*
+* Latches the most recent position/velocity feedback for one joint and
+* re-emits it at a fixed rate, so downstream control logic always sees a
+* value even on ticks where fresh hardware feedback didn't arrive.
+*/
+target Python
+
+reactor ReadSensorDataUnit(period = 100 ms) {
+  input qpos
+  input qvel
+  output last_qpos
+  output last_qvel
+  state last_qpos = 0.0
+  state last_qvel = 0.0
+
+  timer t(0, period)
+  reaction(qpos) {=
+    self.last_qpos = qpos.value
+  =}
+  reaction(qvel) {=
+    self.last_qvel = qvel.value
+  =}
+  reaction(t) -> last_qpos, last_qvel {=
+    last_qpos.set(self.last_qpos)
+    last_qvel.set(self.last_qvel)
+  =}
+}

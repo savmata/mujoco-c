@@ -1,0 +1,63 @@
+/*
+* Reusable control stack for one Interbotix ViperX 300s. Factored out of
+* OneArmController.lf so the exact same building block can be instantiated
+* once or multiple times (e.g. TwoArmController.lf) without
+* duplicating the control logic.
+*/
+target Python
+
+import RealRobotROS2 from "RealRobotROS2.lf"
+import Pathplanner from "Pathplanner.lf"
+import ReadSensorDataUnit from "ReadSensorDataUnit.lf"
+import SetMotor from "SetMotor.lf"
+
+reactor RobotControl(
+    period = 100 ms,
+    step = 0.02,
+    high_limit = 0.5,
+    low_limit = -0.5,
+    home = 0.0,
+    bank_index = 0) {
+  input restart
+  input qpos
+  input qvel
+  output command
+  state motor = 0.0
+
+  reaction(restart) {=
+    self.motor = 0.0
+  =}
+
+  planner = new Pathplanner(
+      period=period, step=step, high_limit=high_limit, low_limit=low_limit,
+      home=home, joint_index=bank_index)
+  motor_ctrl = new SetMotor(period=period)
+  read_data = new ReadSensorDataUnit(period=period)
+
+  qpos -> read_data.qpos
+  qvel -> read_data.qvel
+  planner.desired -> motor_ctrl.motor
+  motor_ctrl.command -> command
+}
+
+reactor ArmController(robot_name="vx300s") {
+  timer read_state_timer(0, 100 ms)
+
+  m = new RealRobotROS2(robot_name=robot_name)
+  # One RobotControl instance per joint: waist, shoulder, elbow,
+  # forearm_roll, wrist_angle, wrist_rotate (bank index order must match
+  # RealRobotROS2's self.joint_names).
+  c = new[6] RobotControl(period = 100 ms)
+
+  c.command -> m.command
+  m.joint_pos -> c.qpos
+  m.joint_vel -> c.qvel
+
+  reaction(startup) {=
+    print(f"*** Arm '{self.robot_name}' control loop starting.")
+  =}
+
+  reaction(read_state_timer) -> m.read_state {=
+    m.read_state.set(True)
+  =}
+}

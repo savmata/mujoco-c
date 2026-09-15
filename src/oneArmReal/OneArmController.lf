@@ -1,0 +1,23 @@
+/*
+* Single, centralized program that controls one interbotix viperx
+* 300s via the interbotix_xs_sdk ROS2 driver.
+*
+* ROS2 services for the interbotix arm must already be running:
+*   ros2 launch interbotix_xsarm_control xsarm_control.launch.py \
+*       robot_model:=vx300s robot_name:=vx300s
+* Or if you want to use a simulated arm add the parameter \
+* "use_sim:=true" at the end.
+*
+* See ArmController.lf for the reusable single-arm control stack.
+*/
+target Python
+
+import ArmController from "ArmController.lf"
+
+main reactor OneArmController(robot_name="vx300s") {
+  arm = new ArmController(robot_name=robot_name)
+
+  reaction(startup) {=
+    print("*** Single-arm vx300s control loop starting. Ctrl+C to quit.")
+  =}
+}

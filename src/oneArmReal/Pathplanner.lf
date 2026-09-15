@@ -1,0 +1,46 @@
+/*
+* Trajectory generator for a single joint. First ramps from wherever this
+* reactor thinks it is to `home`. Once home is reached, the
+* joint with joint_index == 0 (the waist) ramps back and forth between low_limit and
+* high_limit; every other joint just holds at `home`.
+*
+*/
+target Python
+
+reactor Pathplanner(
+    period = 100 ms,
+    step = 0.02,
+    high_limit = 0.5,
+    low_limit = -0.5,
+    home = 0.0,
+    joint_index = 0) {
+  output desired
+  state motor = 0.0
+  state homed = False
+  state cur_step = 0.0
+
+  reaction(startup) {=
+    self.cur_step = self.step
+  =}
+
+  timer t(0, period)
+  reaction(t) -> desired {=
+    if not self.homed:
+      if abs(self.motor - self.home) <= abs(self.cur_step):
+        self.motor = self.home
+        self.homed = True
+      elif self.motor < self.home:
+        self.motor += abs(self.cur_step)
+      else:
+        self.motor -= abs(self.cur_step)
+      desired.set(self.motor)
+      return
+
+    desired.set(self.motor)
+
+    if self.joint_index == 0:
+      self.motor += self.cur_step
+      if self.motor > self.high_limit or self.motor < self.low_limit:
+        self.cur_step = -self.cur_step
+  =}
+}

@@ -1,0 +1,108 @@
+/*
+* Hardware-facing reactor for a single Interbotix ViperX 300s (vx300s).
+*
+* This does NOT talk to the arm directly. The vx300s is a Dynamixel-servo
+* arm driven by the `interbotix_xs_sdk` ROS2 driver node. This reactor is a
+* thin bridge: it publishes joint position commands and reads back joint
+* state on the same ROS2 topics the driver already exposes.
+*
+* Prerequisites:
+*   - The interbotix driver must already be running, e.g.:
+*       ros2 launch interbotix_xsarm_control xsarm_control.launch.py \
+*           robot_model:=vx300s robot_name:=vx300s
+*   - ROS2 and the interbotix workspace overlay must be sourced in the
+*     shell that builds/runs the generated LF program, so that `rclpy`,
+*     `sensor_msgs`, and `interbotix_xs_msgs` are importable by lfc's
+*     Python interpreter.
+*   - The "arm" joint group must be in "position" operating mode. This is
+*     the default for xsarm_control.launch.py, so no mode-switch service
+*     call is made here. If your launch config uses a different default,
+*     add a call to the `/<robot_name>/set_operating_modes` service in
+*     reaction(startup).
+*
+* Joint order below (waist, shoulder, elbow, forearm_roll, wrist_angle,
+* wrist_rotate) matches the standard vx300s "arm" group order.
+*
+* The gripper is intentionally not wired up here - it uses a separate
+* JointSingleCommand topic ("commands/joint_single") and typically a
+* different operating mode (current or pwm).
+*/
+target Python
+
+preamble {=
+  # rclpy's C extension is only built against ROS2 Galactic's system Python
+  # (3.8), while the LF Python target requires >=3.10. So instead of
+  # importing rclpy in this process, this reactor drives rclpy_bridge.py as
+  # a subprocess under the system Python and talks to it over stdin/stdout
+  # (one JSON request per line in, one JSON response per line out).
+  import json
+  import os
+  import subprocess
+
+  # package dir must be adjusted if run on another machine
+  _LF_PACKAGE_DIR = "/home/sven/mujoco-c/mujoco-c" 
+  _BRIDGE_SCRIPT = os.path.join(_LF_PACKAGE_DIR, "src", "oneArmReal", "rclpy_bridge.py")
+
+  def _bridge_call(proc, payload):
+    proc.stdin.write(json.dumps(payload) + "\n")
+    proc.stdin.flush()
+    return json.loads(proc.stdout.readline())
+=}
+
+reactor RealRobotROS2(robot_name="vx300s", joint_group="arm") {
+  input restart          # bool: trigger a homing/reset sequence
+  input read_state        # bool: pull the latest joint_states + publish output
+  input[6] command        # commanded position (rad) per joint, bank order below
+
+  output[6] joint_pos      # last known position (rad) per joint
+  output[6] joint_vel      # last known velocity (rad/s) per joint
+
+  state proc               # subprocess.Popen running rclpy_bridge.py
+  state last_cmd            # list of the last 6 commanded positions
+
+  reaction(startup) {=
+    self.last_cmd = [0.0] * 6
+
+    self.proc = subprocess.Popen(
+        ["/usr/bin/python3", _BRIDGE_SCRIPT, self.robot_name, self.joint_group],
+        stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True, bufsize=1)
+
+    print(f"[RealRobotROS2] Bridging to interbotix driver '{self.robot_name}' "
+          "via rclpy subprocess (Python 3.8). Waiting for joint_states...")
+  =}
+
+  reaction(restart) {=
+    # TODO: implement a real homing sequence, e.g. command self.last_cmd to
+    # the arm's sleep/home pose. Left as a no-op for now.
+    print("[RealRobotROS2] restart requested (not yet implemented).")
+  =}
+
+  reaction(read_state) -> joint_pos, joint_vel {=
+    if not read_state.value:
+      return
+    # Non-blocking: the bridge processes any ROS2 callbacks that have
+    # arrived, then reports whatever it has so far. This keeps the hardware
+    # bridge from ever stalling the LF control loop while waiting on the
+    # network.
+    resp = _bridge_call(self.proc, {"op": "read_state"})
+    for i in range(6):
+      if resp["pos"][i] is not None:
+        joint_pos[i].set(resp["pos"][i])
+        joint_vel[i].set(resp["vel"][i])
+  =}
+
+  reaction(command) {=
+    changed = False
+    for i, port in enumerate(command):
+      if port.is_present:
+        self.last_cmd[i] = port.value
+        changed = True
+    if changed:
+      _bridge_call(self.proc, {"op": "command", "cmd": self.last_cmd})
+  =}
+
+  reaction(shutdown) {=
+    _bridge_call(self.proc, {"op": "shutdown"})
+    self.proc.wait(timeout=2)
+  =}
+}
