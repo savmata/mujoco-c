@@ -19,3 +19,4 @@ Problem aktuell: ROS2 galactic verlangt python 3.8. Interbotix ROS2 interface ve
 
 - Visualisierung logik ebene wie die unterschiedlichen controller interagierren bzw. kontrollflussablauf visualisieren (LF Diagramme als baseline könnten hilfreich sein. Dazu friederikes RealRobots controller als vergleich nehmen.)
 - Dazu noch eine visualisierung der cpu ausführungsebene
+
