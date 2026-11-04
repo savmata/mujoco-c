@@ -43,3 +43,8 @@ and receive time.
 
 For manually sending motion goals to a robot arm via ros2 topics (adjust the name parameter and the path in the ros2 call to the corresponding arm name):
 ros2 topic pub --rate 10 /left/commands/joint_group interbotix_xs_msgs/msg/JointGroupCommand '{name: arm, cmd: [0.5, 0.0, 0.0, 0.0, 0.0, 0.0,0.0]}'
+
+## Things to consider going forward
+
+- Simulated arm is heavily constrained regarding the motion and control types. See "install/interbotix_xs_sdk/lib/interbotix_xs_sdk/xs_sdk_sim.py" docstrings. For example only profile type permitted is time-based. Default value for every motion is set to 2000ms per motion.
+- Real hardware is constrained by latency timer settings for the used usb bus. See <https://docs.robotis.com/docs/parts/interface/u2d2/#usb-latency-setting> for reference.

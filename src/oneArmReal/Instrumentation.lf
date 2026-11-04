@@ -1,0 +1,57 @@
+/*
+* Measurement-only reactors. They have no effect on the control behaviour:
+* they only record user tracepoints (needs `tracing: true` in the main
+* program; without it the tracepoint calls are no-ops).
+*/
+target Python
+
+preamble {=
+  # Tracepoint helpers.
+  def _tp_register(reactor, description):
+    register = getattr(reactor, "register_user_trace_event", None)
+    return register(description) if register is not None else 0
+
+  def _tp_value(reactor, handle, value):
+    if handle:
+      reactor.tracepoint_user_value(handle, int(value))
+=}
+
+/*
+* Records how far apart in time the two arms newest joint_states samples are,
+* as the controller sees them in the same control tick. Wire each arm's
+* `sample_meta` into meta_a / meta_b.
+*
+* Tracepoints (ns, a - b):
+*   skew/<a>-<b>/stamp_ns  difference of the two header.stamp values (sampling
+*                          time offset, the intrinsic skew of the drivers)
+*   skew/<a>-<b>/recv_ns   difference of the bridge receive times
+*   skew/<a>-<b>/both_fresh  1 if both samples are new since the previous
+*                          tick, else 0 (stale samples inflate the skew)
+*/
+reactor SampleSkewProbe(label_a="a", label_b="b") {
+  input meta_a
+  input meta_b
+  state tp_stamp
+  state tp_recv
+  state tp_fresh
+
+  reaction(startup) {=
+    base = f"skew/{self.label_a}-{self.label_b}"
+    self.tp_stamp = _tp_register(self, f"{base}/stamp_ns")
+    self.tp_recv = _tp_register(self, f"{base}/recv_ns")
+    self.tp_fresh = _tp_register(self, f"{base}/both_fresh")
+  =}
+
+  reaction(meta_a, meta_b) {=
+    if not (meta_a.is_present and meta_b.is_present):
+      return
+    a, b = meta_a.value, meta_b.value
+    if a["stamp_ns"] is None or b["stamp_ns"] is None:
+      return
+    _tp_value(self, self.tp_stamp, a["stamp_ns"] - b["stamp_ns"])
+    if a["recv_ns"] is not None and b["recv_ns"] is not None:
+      _tp_value(self, self.tp_recv, a["recv_ns"] - b["recv_ns"])
+    fresh = (not a["stale"]) and (not b["stale"])
+    _tp_value(self, self.tp_fresh, 1 if fresh else 0)
+  =}
+}
