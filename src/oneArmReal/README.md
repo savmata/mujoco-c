@@ -5,7 +5,7 @@
 ### Gazebo Classic Crash
 
 When trying to launch the arm with a gazebo classic simulation (as intended by interbotix, see: <https://docs.trossenrobotics.com/interbotix_xsarms_docs/ros2_packages/simulation_configuration.html>)
-the launch may fail. This is due to the gazebo setup not being sourced. If this happens, try this in your workspace: 
+the launch may fail. This is due to the gazebo setup not being sourced. If this happens, try this in your workspace:
 
 `. /usr/share/gazebo/setup.sh`
 
@@ -15,8 +15,31 @@ ROS2 galactic geochelone (the ros2 version required by the interbotix python-ros
 
 Problem aktuell: ROS2 galactic verlangt python 3.8. Interbotix ROS2 interface verlangt ROS2 galactic ODER humble (humble verlangt ubuntu linux 22.04. Humble hawksbill jedoch funktionert aber mit python 3.10.4 <https://docs.ros.org/en/kilted/Releases/Release-Humble-Hawksbill.html#supported-platforms> . Wechsel zu ubuntu 22.04 und ROS2 humble könnte aufwendig sein, möglicherweise neue fehler aufbringen, jedoch aber das python mismatch problem lösen, da ros2 humble und lingua franca mit python 3.10 laufen. Das würde theoretisch den workaround obsolet machen. Ubuntu auf dem jetson ist jedoch abhängig von dem jetpack(L4T r35.1 / JetPack 5.x). Kein einfaches upgrade, sondern ein kompletter reflash mit festplatten wipe -> aufwändig) (aktuell r35 -> r36.5.2 ,NVIDIA Jetson Linux 36.5.2 <https://developer.nvidia.com/embedded/jetson-linux-r3652>)
 
-### TODO
+## Leader-follower controller
 
-- Visualisierung logik ebene wie die unterschiedlichen controller interagierren bzw. kontrollflussablauf visualisieren (LF Diagramme als baseline könnten hilfreich sein. Dazu friederikes RealRobots controller als vergleich nehmen.)
-- Dazu noch eine visualisierung der cpu ausführungsebene
+`TwoArmController.lf` runs two arms with a configurable leader:
 
+```sh
+lfc TwoArmController.lf -o gen
+python3 gen/src-gen/TwoArmController/TwoArmController.py
+```
+
+The `leader_is_left` parameter selects which arm is the leader. The
+`LeaderFollowerCoordinator` forwards the leader's measured joint positions,
+not its planned goals, to the follower. The follower then plans toward those
+sensor values for all six arm joints.
+
+The leader is passive: LF only reads its `joint_states` and never publishes
+commands to it, so it can be moved by hand or with `ros2 topic pub` without
+being overwritten. An arm is passive if `arm_is_a == leader_is_a`.
+
+The ROS2 bridge subscribes to `/<robot_name>/joint_states`. It receives
+messages in a background thread (so the newest sample is always the one read),
+accepts messages with no velocity array and normalizes namespaced joint names
+such as `left/waist`. Each read also returns the sample's `seq`, `header.stamp`
+and receive time.
+
+## Useful Commands
+
+For manually sending motion goals to a robot arm via ros2 topics (adjust the name parameter and the path in the ros2 call to the corresponding arm name):
+ros2 topic pub --rate 10 /left/commands/joint_group interbotix_xs_msgs/msg/JointGroupCommand '{name: arm, cmd: [0.5, 0.0, 0.0, 0.0, 0.0, 0.0,0.0]}'

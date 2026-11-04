@@ -1,0 +1,90 @@
+/*
+* Control-flow reactors that sit above ArmController and decide what goal to send and when.
+*/
+target Python
+
+/*
+* Drives two arms through an indefinite turn-taking sequence: 
+* Move between waist joints limits but wait until other arm instance reached its goal before poceeding.
+* Wire an arm's `reached` output into `reached_a` /
+* `reached_b` and this reactor's `goal_a` / `goal_b` outputs into that
+* arm's `goal` input.
+*/
+reactor TurnBasedLimitCoordinator(high_limit=0.5, low_limit=-0.5) {
+  input reached_a
+  input reached_b
+  output goal_a
+  output goal_b
+  state current_limit = 0.0
+  state waiting_for_b = False
+
+  reaction(startup) -> goal_a {=
+    self.current_limit = self.high_limit
+    self.waiting_for_b = False
+    goal_a.set(self.current_limit)
+    print(f"[Coordinator] Arm A(left) -> {self.current_limit:.3f}, waiting for it to arrive.")
+  =}
+
+  reaction(reached_a) -> goal_b {=
+    if self.waiting_for_b:
+      return
+    self.waiting_for_b = True
+    goal_b.set(self.current_limit)
+    print(f"[Coordinator] Arm A(left) reached {self.current_limit:.3f}. Arm B(right) -> {self.current_limit:.3f}.")
+  =}
+
+  reaction(reached_b) -> goal_a {=
+    if not self.waiting_for_b:
+      return
+    self.waiting_for_b = False
+    self.current_limit = self.low_limit if self.current_limit == self.high_limit else self.high_limit
+    goal_a.set(self.current_limit)
+    print(f"[Coordinator] Arm B(right) reached target. Arm A(left) -> {self.current_limit:.3f}.")
+  =}
+}
+
+/*
+* Single-arm equivalent: sends `high_limit`, then on `reached` flips to
+* `low_limit`, then back, indefinitely.
+*/
+reactor LimitBouncer(high_limit=0.5, low_limit=-0.5) {
+  input reached
+  output goal
+  state current_limit = 0.0
+
+  reaction(startup) -> goal {=
+    self.current_limit = self.high_limit
+    goal.set(self.current_limit)
+  =}
+
+  reaction(reached) -> goal {=
+    self.current_limit = self.low_limit if self.current_limit == self.high_limit else self.high_limit
+    goal.set(self.current_limit)
+  =}
+}
+
+/*
+ * Mirrors measured joint positions from one arm into the other arm's goal inputs.
+ */
+reactor LeaderFollowerCoordinator(leader_is_a=True) {
+  input[6] position_a
+  input[6] position_b
+  output[6] goal_a
+  output[6] goal_b
+
+  reaction(position_a) -> goal_b {=
+    if not self.leader_is_a:
+      return
+    for i, port in enumerate(position_a):
+      if port.is_present:
+        goal_b[i].set(port.value)
+  =}
+
+  reaction(position_b) -> goal_a {=
+    if self.leader_is_a:
+      return
+    for i, port in enumerate(position_b):
+      if port.is_present:
+        goal_a[i].set(port.value)
+  =}
+}

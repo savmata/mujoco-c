@@ -11,9 +11,8 @@
 *       ros2 launch interbotix_xsarm_control xsarm_control.launch.py \
 *           robot_model:=vx300s robot_name:=vx300s
 *   - ROS2 and the interbotix workspace overlay must be sourced in the
-*     shell that builds/runs the generated LF program, so that `rclpy`,
-*     `sensor_msgs`, and `interbotix_xs_msgs` are importable by lfc's
-*     Python interpreter.
+*     shell that builds/runs the generated LF program, so that the bridge
+*     subprocess can import `rclpy`, `sensor_msgs`, and `interbotix_xs_msgs`.
 *   - The "arm" joint group must be in "position" operating mode. This is
 *     the default for xsarm_control.launch.py, so no mode-switch service
 *     call is made here. If your launch config uses a different default,
@@ -22,6 +21,19 @@
 *
 * Joint order below (waist, shoulder, elbow, forearm_roll, wrist_angle,
 * wrist_rotate) matches the standard vx300s "arm" group order.
+*
+* Tracing: with `tracing: true` in the main program, every read and command
+* records user tracepoints named "<robot_name>/<metric>" (values in ns unless
+* noted; analyze with tools/analyze_trace.py):
+*   stamp_ns          header.stamp of the sample the controller sees (wall clock)
+*   sample_seq        number of joint_states messages the bridge has received
+*   age_at_bridge_ns  bridge receive time - stamp   (driver -> DDS -> bridge)
+*   age_at_lf_ns      time the LF reaction saw the reply - stamp
+*   bridge_handle_ns  bridge-internal time to serve the read request
+*   read_rtt_ns       LF-side round trip of the read_state call (pipe + bridge)
+*   cmd_rtt_ns        LF-side round trip of the command call
+*   cmd_publish_ns    bridge-side duration of the ROS publish() call
+* Wall-clock values (time.time_ns) are only comparable on a single machine.
 *
 * The gripper is intentionally not wired up here - it uses a separate
 * JointSingleCommand topic ("commands/joint_single") and typically a
@@ -37,38 +49,99 @@ preamble {=
   # (one JSON request per line in, one JSON response per line out).
   import json
   import os
+  import select
   import subprocess
+  import sys
+  import time
 
-  # package dir must be adjusted if run on another machine
-  _LF_PACKAGE_DIR = "/home/sven/mujoco-c/mujoco-c" 
-  _BRIDGE_SCRIPT = os.path.join(_LF_PACKAGE_DIR, "src", "oneArmReal", "rclpy_bridge.py")
+  _BRIDGE_SCRIPT = os.environ.get(
+      "LF_RCLPY_BRIDGE",
+      os.path.join(os.path.dirname(os.path.abspath(__file__)), "rclpy_bridge.py"))
+  _BRIDGE_TIMEOUT_S = float(os.environ.get("LF_RCLPY_BRIDGE_TIMEOUT", "1.0"))
+
+  # Tracepoint helpers. The Python user-tracepoint API exists only in newer LF
+  # releases (tested with 0.13.0): without it, or with tracing disabled, the
+  # handle is 0 and every tracepoint call is skipped.
+  def _tp_register(reactor, description):
+    register = getattr(reactor, "register_user_trace_event", None)
+    return register(description) if register is not None else 0
+
+  def _tp_value(reactor, handle, value):
+    if handle:
+      reactor.tracepoint_user_value(handle, int(value))
+
+  def _bridge_poll_ready(proc):
+    # Non-blocking check for the bridge's one-time {"ready": true} line, so
+    # LF startup is never stalled by rclpy initialisation.
+    ready, _, _ = select.select([proc.stdout], [], [], 0)
+    if not ready:
+      return False
+    line = proc.stdout.readline()
+    if not line:
+      raise RuntimeError(f"rclpy bridge exited during startup (code {proc.poll()})")
+    return bool(json.loads(line).get("ready"))
 
   def _bridge_call(proc, payload):
+    if proc.poll() is not None:
+      raise RuntimeError(f"rclpy bridge exited (code {proc.returncode})")
     proc.stdin.write(json.dumps(payload) + "\n")
     proc.stdin.flush()
-    return json.loads(proc.stdout.readline())
+    ready, _, _ = select.select([proc.stdout], [], [], _BRIDGE_TIMEOUT_S)
+    if not ready:
+      raise TimeoutError(f"no answer from rclpy bridge within {_BRIDGE_TIMEOUT_S} s")
+    line = proc.stdout.readline()
+    if not line:
+      raise RuntimeError("rclpy bridge closed its stdout")
+    resp = json.loads(line)
+    if not resp.get("ok", False):
+      raise RuntimeError(f"rclpy bridge error: {resp.get('error')}")
+    return resp
 =}
 
-reactor RealRobotROS2(robot_name="vx300s", joint_group="arm") {
+reactor RealRobotROS2(
+    robot_name="vx300s",
+    joint_group="arm",
+    arm_is_a=True,
+    leader_is_a=False) {
   input restart          # bool: trigger a homing/reset sequence
   input read_state        # bool: pull the latest joint_states + publish output
   input[6] command        # commanded position (rad) per joint, bank order below
 
-  output[6] joint_pos      # last known position (rad) per joint
-  output[6] joint_vel      # last known velocity (rad/s) per joint
+  output[6] joint_position      # last known position (rad) per joint
+  output[6] joint_velocity      # last known velocity (rad/s) per joint
+  # Per-read metadata (dict): seq, stamp_ns (header.stamp), recv_ns (when the
+  # bridge received the sample), now_ns (bridge reply time), handle_ns
+  # (bridge-internal handling time) and stale (same sample as the last read).
+  output sample_meta
 
   state proc               # subprocess.Popen running rclpy_bridge.py
-  state last_cmd            # list of the last 6 commanded positions
+  state ready              # bridge has reported {"ready": true}
+  state failed             # bridge failure seen; stop talking to it
+  state passive            # True => never publish commands
+  state last_cmd           # last 6 commanded positions; None until known
+  state last_seq           # seq of the previous read, to flag stale samples
 
   reaction(startup) {=
-    self.last_cmd = [0.0] * 6
+    self.passive = (self.leader_is_a == self.arm_is_a)
+    self.ready = False
+    self.failed = False
+    self.last_cmd = [None] * 6
+    self.last_seq = None
+
+    # Tracepoint handles (0 when tracing is disabled, which makes the
+    # tracepoint calls no-ops).
+    self.tp = {
+        key: _tp_register(self, f"{self.robot_name}/{key}")
+        for key in ("stamp_ns", "sample_seq", "age_at_bridge_ns", "age_at_lf_ns",
+                    "bridge_handle_ns", "read_rtt_ns", "cmd_rtt_ns", "cmd_publish_ns")}
 
     self.proc = subprocess.Popen(
         ["/usr/bin/python3", _BRIDGE_SCRIPT, self.robot_name, self.joint_group],
         stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True, bufsize=1)
 
-    print(f"[RealRobotROS2] Bridging to interbotix driver '{self.robot_name}' "
-          "via rclpy subprocess (Python 3.8). Waiting for joint_states...")
+    mode = "PASSIVE (read-only, no commands)" if self.passive else "active"
+    print(f"[RealRobotROS2] '{self.robot_name}' is {mode}. Bridging to interbotix "
+          "driver via rclpy subprocess; waiting for the bridge to become ready.")
   =}
 
   reaction(restart) {=
@@ -77,32 +150,84 @@ reactor RealRobotROS2(robot_name="vx300s", joint_group="arm") {
     print("[RealRobotROS2] restart requested (not yet implemented).")
   =}
 
-  reaction(read_state) -> joint_pos, joint_vel {=
-    if not read_state.value:
+  reaction(read_state) -> joint_position, joint_velocity, sample_meta {=
+    if self.failed or not read_state.value:
       return
-    # Non-blocking: the bridge processes any ROS2 callbacks that have
-    # arrived, then reports whatever it has so far. This keeps the hardware
-    # bridge from ever stalling the LF control loop while waiting on the
-    # network.
-    resp = _bridge_call(self.proc, {"op": "read_state"})
+    try:
+      if not self.ready:
+        self.ready = _bridge_poll_ready(self.proc)
+        if not self.ready:
+          return
+        print(f"[RealRobotROS2] bridge for '{self.robot_name}' is ready.")
+      # The bridge just snapshots the newest joint_states message (received
+      # by its own thread), so this call never waits on ROS.
+      t_call = time.perf_counter_ns()
+      resp = _bridge_call(self.proc, {"op": "read_state"})
+      read_rtt_ns = time.perf_counter_ns() - t_call
+      lf_now_ns = time.time_ns()
+    except Exception as e:
+      self.failed = True
+      print(f"[RealRobotROS2] '{self.robot_name}' bridge failure: {e!r}. Stopping.",
+            file=sys.stderr)
+      request_stop()
+      return
+
     for i in range(6):
       if resp["pos"][i] is not None:
-        joint_pos[i].set(resp["pos"][i])
-        joint_vel[i].set(resp["vel"][i])
+        joint_position[i].set(resp["pos"][i])
+        if self.last_cmd[i] is None:
+          self.last_cmd[i] = resp["pos"][i]
+      if resp["vel"][i] is not None:
+        joint_velocity[i].set(resp["vel"][i])
+
+    meta = {k: resp.get(k) for k in ("seq", "stamp_ns", "recv_ns", "now_ns", "handle_ns")}
+    meta["stale"] = (resp.get("seq") == self.last_seq)
+    self.last_seq = resp.get("seq")
+    sample_meta.set(meta)
+
+    _tp_value(self, self.tp["read_rtt_ns"], read_rtt_ns)
+    _tp_value(self, self.tp["bridge_handle_ns"], resp["handle_ns"])
+    _tp_value(self, self.tp["sample_seq"], resp["seq"])
+    if resp.get("stamp_ns") is not None:
+      _tp_value(self, self.tp["stamp_ns"], resp["stamp_ns"])
+      _tp_value(self, self.tp["age_at_lf_ns"], lf_now_ns - resp["stamp_ns"])
+      if resp.get("recv_ns") is not None:
+        _tp_value(self, self.tp["age_at_bridge_ns"],
+                                   resp["recv_ns"] - resp["stamp_ns"])
   =}
 
   reaction(command) {=
-    changed = False
+    if self.passive or self.failed or not self.ready:
+      return
     for i, port in enumerate(command):
       if port.is_present:
         self.last_cmd[i] = port.value
-        changed = True
-    if changed:
-      _bridge_call(self.proc, {"op": "command", "cmd": self.last_cmd})
+    if any(c is None for c in self.last_cmd):
+      return  # not all six joints known yet
+    try:
+      t_call = time.perf_counter_ns()
+      resp = _bridge_call(self.proc, {"op": "command", "cmd": self.last_cmd})
+      _tp_value(self, self.tp["cmd_rtt_ns"], time.perf_counter_ns() - t_call)
+      _tp_value(self, self.tp["cmd_publish_ns"], resp["publish_ns"])
+    except Exception as e:
+      self.failed = True
+      print(f"[RealRobotROS2] '{self.robot_name}' bridge failure: {e!r}. Stopping.",
+            file=sys.stderr)
+      request_stop()
   =}
 
   reaction(shutdown) {=
-    _bridge_call(self.proc, {"op": "shutdown"})
-    self.proc.wait(timeout=2)
+    if self.proc is None or self.proc.poll() is not None:
+      return
+    if self.failed:
+      self.proc.kill()
+      return
+    try:
+      _bridge_call(self.proc, {"op": "shutdown"})
+      self.proc.wait(timeout=2)
+    except Exception as e:
+      print(f"[RealRobotROS2] '{self.robot_name}' bridge did not shut down cleanly "
+            f"({e!r}); killing it.", file=sys.stderr)
+      self.proc.kill()
   =}
 }

@@ -10,12 +10,19 @@
 *
 * See ArmController.lf for the reusable single-arm control stack.
 */
-target Python
+target Python {
+  files: ["rclpy_bridge.py"]
+}
 
 import ArmController from "ArmController.lf"
+import LimitBouncer from "Coordinator.lf"
 
 main reactor OneArmController(robot_name="vx300s") {
   arm = new ArmController(robot_name=robot_name)
+  bouncer = new LimitBouncer()
+
+  bouncer.goal -> arm.goal
+  arm.reached -> bouncer.reached
 
   reaction(startup) {=
     print("*** Single-arm vx300s control loop starting. Ctrl+C to quit.")

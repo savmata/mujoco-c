@@ -1,30 +1,61 @@
 /*
 * Trajectory generator for a single joint. First ramps from wherever this
-* reactor thinks it is to `home`. Once home is reached, the
-* joint with joint_index == 0 (the waist) ramps back and forth between low_limit and
-* high_limit; every other joint just holds at `home`.
+* reactor thinks it is to `home`. Once home is reached, it holds position
+* until an external `goal` arrives on the input, then ramps the commanded
+* setpoint toward that goal at `step` per period.
 *
+* `reached` is NOT fired as soon as the commanded setpoint arrives at the
+* goal - the real servo lags behind whatever we command, so that would
+* signal "done" while the physical arm is still moving. Instead, once the
+* commanded ramp finishes, this reactor watches the real `actual_pos`
+* feedback and only fires `reached` once it has stayed within
+* `pos_tolerance` of the goal for `settle_periods` consecutive control
+* periods (debounced, so one lucky noisy sample can't trigger it early).
+*
+* A joint that never receives a goal just holds at `home` forever, so
+* this same block works for both driven and passive joints. Driving the
+* goal from outside (rather than deciding it internally) is what lets a
+* higher-level coordinator sequence multiple joints/arms against each
+* other instead of each one bouncing on its own.
 */
 target Python
 
 reactor Pathplanner(
     period = 100 ms,
     step = 0.02,
-    high_limit = 0.5,
-    low_limit = -0.5,
     home = 0.0,
-    joint_index = 0) {
+    pos_tolerance = 0.02,
+    settle_periods = 5,
+    label="") {
+  input goal
+  input actual_position
   output desired
+  output reached
   state motor = 0.0
   state homed = False
   state cur_step = 0.0
+  state has_goal = False
+  state current_goal = 0.0
+  state goal_reached = False
+  state commanded_arrived = False
+  state last_actual_position = 0.0
+  state settle_count = 0
+
+  timer t(0, period)
 
   reaction(startup) {=
     self.cur_step = self.step
   =}
 
-  timer t(0, period)
-  reaction(t) -> desired {=
+  # Declared before reaction(goal) and reaction(actual_pos): LF gives
+  # reactions of the same reactor an implicit precedence edge in
+  # declaration order, regardless of shared ports. If either of those
+  # came first, that edge would run their input -> this reaction ->
+  # reached, closing a causality cycle through any coordinator that
+  # reacts to `reached` by sending a new `goal`. With reaction(t) first,
+  # the forced edges run the other way and can't feed back into an
+  # output.
+  reaction(t) -> desired, reached {=
     if not self.homed:
       if abs(self.motor - self.home) <= abs(self.cur_step):
         self.motor = self.home
@@ -36,11 +67,39 @@ reactor Pathplanner(
       desired.set(self.motor)
       return
 
-    desired.set(self.motor)
+    if self.has_goal and not self.goal_reached:
+      if abs(self.motor - self.current_goal) <= self.step:
+        self.motor = self.current_goal
+        self.commanded_arrived = True
+      elif self.motor < self.current_goal:
+        self.motor += self.step
+      else:
+        self.motor -= self.step
 
-    if self.joint_index == 0:
-      self.motor += self.cur_step
-      if self.motor > self.high_limit or self.motor < self.low_limit:
-        self.cur_step = -self.cur_step
+      if self.commanded_arrived:
+        if abs(self.last_actual_position - self.current_goal) <= self.pos_tolerance:
+          self.settle_count += 1
+        else:
+          self.settle_count = 0
+        print(f"[Pathplanner {self.label}] goal={self.current_goal:.3f} "
+              f"actual_pos={self.last_actual_position:.3f} "
+              f"settle={self.settle_count}/{self.settle_periods}")
+        if self.settle_count >= self.settle_periods:
+          self.goal_reached = True
+          reached.set(True)
+
+    desired.set(self.motor)
+  =}
+
+  reaction(goal) {=
+    self.current_goal = goal.value
+    self.has_goal = True
+    self.goal_reached = False
+    self.commanded_arrived = False
+    self.settle_count = 0
+  =}
+
+  reaction(actual_position) {=
+    self.last_actual_position = actual_position.value
   =}
 }

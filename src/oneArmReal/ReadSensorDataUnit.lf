@@ -6,22 +6,22 @@
 target Python
 
 reactor ReadSensorDataUnit(period = 100 ms) {
-  input qpos
-  input qvel
-  output last_qpos
-  output last_qvel
-  state last_qpos = 0.0
-  state last_qvel = 0.0
+  input qposition
+  input qvelocity
+  output last_qposition
+  output last_qvelocity
+  state last_qposition = 0.0
+  state last_qvelocity = 0.0
 
   timer t(0, period)
-  reaction(qpos) {=
-    self.last_qpos = qpos.value
+  reaction(t) -> last_qposition, last_qvelocity {=
+    last_qposition.set(self.last_qposition)
+    last_qvelocity.set(self.last_qvelocity)
   =}
-  reaction(qvel) {=
-    self.last_qvel = qvel.value
+  reaction(qposition) {=
+    self.last_qposition = qposition.value
   =}
-  reaction(t) -> last_qpos, last_qvel {=
-    last_qpos.set(self.last_qpos)
-    last_qvel.set(self.last_qvel)
+  reaction(qvelocity) {=
+    self.last_qvelocity = qvelocity.value
   =}
 }

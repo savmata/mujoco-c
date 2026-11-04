@@ -11,10 +11,10 @@ reactor SetMotor(period = 100 ms) {
   state last_motor = 0.0
 
   timer t(0, period)
-  reaction(motor) {=
-    self.last_motor = motor.value
-  =}
   reaction(t) -> command {=
     command.set(self.last_motor)
+  =}
+  reaction(motor) {=
+    self.last_motor = motor.value
   =}
 }

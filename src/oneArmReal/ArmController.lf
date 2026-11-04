@@ -11,17 +11,38 @@ import Pathplanner from "Pathplanner.lf"
 import ReadSensorDataUnit from "ReadSensorDataUnit.lf"
 import SetMotor from "SetMotor.lf"
 
+reactor GoalMux {
+  input goal
+  input[6] sensor_goal
+  output[6] goals
+
+  reaction(goal) -> goals {=
+    goals[0].set(goal.value)
+  =}
+
+  reaction(sensor_goal) -> goals {=
+    for i, port in enumerate(sensor_goal):
+      if port.is_present:
+        goals[i].set(port.value)
+  =}
+}
+
 reactor RobotControl(
-    period = 100 ms,
-    step = 0.02,
-    high_limit = 0.5,
-    low_limit = -0.5,
+    period = 100 ms, # tick duration, can be experimented with based on measured max duration
+    step = 0.04, # max velocity value. Lower for safety,
+    # but can lead to follower falling behind when leader gets manipulated through ros2 topics.
+    # Should be experimented with
     home = 0.0,
-    bank_index = 0) {
+    pos_tolerance = 0.02,
+    settle_periods = 5,
+    label="",
+    verbose = False) {
   input restart
-  input qpos
-  input qvel
+  input qposition
+  input qvelocity
+  input goal
   output command
+  output reached
   state motor = 0.0
 
   reaction(restart) {=
@@ -29,35 +50,74 @@ reactor RobotControl(
   =}
 
   planner = new Pathplanner(
-      period=period, step=step, high_limit=high_limit, low_limit=low_limit,
-      home=home, joint_index=bank_index)
+      period=period, step=step, home=home,
+      pos_tolerance=pos_tolerance, settle_periods=settle_periods, label=label,
+      verbose=verbose)
   motor_ctrl = new SetMotor(period=period)
   read_data = new ReadSensorDataUnit(period=period)
 
-  qpos -> read_data.qpos
-  qvel -> read_data.qvel
+  qposition -> read_data.qposition
+  qvelocity -> read_data.qvelocity
+  read_data.last_qposition -> planner.actual_position
+  goal -> planner.goal
+  planner.reached -> reached
   planner.desired -> motor_ctrl.motor
   motor_ctrl.command -> command
 }
 
-reactor ArmController(robot_name="vx300s") {
-  timer read_state_timer(0, 100 ms)
+/*
+* `period` is the control period of the whole stack (state polling, planning,
+* motor output). `arm_is_a` / `leader_is_a` select passive (read-only) mode:
+* the arm is passive if the two are equal.
+* A single-arm program just keeps the defaults and gets an active arm.
+*/
+reactor ArmController(
+    robot_name="vx300s",
+    period = 100 ms,
+    home=0.0,
+    pos_tolerance=0.02,
+    settle_periods=5,
+    arm_is_a=True,
+    leader_is_a=False,
+    verbose=False) {
+  timer read_state_timer(0, period)
+  # The waist remains a separate instance so the existing scalar `goal`
+  # interface stays compatible with the single-arm controller. The banked
+  # sensor_goal interface can drive all six joints through GoalMux.
+  input goal
+  input[6] sensor_goal
+  output reached
+  output[6] joint_position
+  output sample_meta   # per-read sample metadata, see RealRobotROS2.lf
 
-  m = new RealRobotROS2(robot_name=robot_name)
-  # One RobotControl instance per joint: waist, shoulder, elbow,
-  # forearm_roll, wrist_angle, wrist_rotate (bank index order must match
-  # RealRobotROS2's self.joint_names).
-  c = new[6] RobotControl(period = 100 ms)
+  robotDriver = new RealRobotROS2(
+      robot_name=robot_name, arm_is_a=arm_is_a, leader_is_a=leader_is_a)
+  goal_mux = new GoalMux()
+  # waist + rest together form one RobotControl per joint, in
+  # RealRobotROS2 self.joint_names bank order: waist, shoulder, elbow,
+  # forearm_roll, wrist_angle, wrist_rotate.
+  waist = new RobotControl(
+      period=period, home=home, pos_tolerance=pos_tolerance,
+      settle_periods=settle_periods, label=robot_name, verbose=verbose)
+  rest = new[5] RobotControl(
+      period=period, home=home, pos_tolerance=pos_tolerance,
+      settle_periods=settle_periods, verbose=verbose)
 
-  c.command -> m.command
-  m.joint_pos -> c.qpos
-  m.joint_vel -> c.qvel
+  waist.command, rest.command -> robotDriver.command
+  robotDriver.joint_position -> waist.qposition, rest.qposition
+  robotDriver.joint_velocity -> waist.qvelocity, rest.qvelocity
+  robotDriver.joint_position -> joint_position
+  robotDriver.sample_meta -> sample_meta
+  goal -> goal_mux.goal
+  sensor_goal -> goal_mux.sensor_goal
+  goal_mux.goals -> waist.goal, rest.goal
+  waist.reached -> reached
 
   reaction(startup) {=
     print(f"*** Arm '{self.robot_name}' control loop starting.")
   =}
 
-  reaction(read_state_timer) -> m.read_state {=
-    m.read_state.set(True)
+  reaction(read_state_timer) -> robotDriver.read_state {=
+    robotDriver.read_state.set(True)
   =}
 }

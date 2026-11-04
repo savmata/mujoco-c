@@ -14,15 +14,42 @@
 * right_robot_name below to match whatever robot_name:= you actually launch
 * with.
 */
-target Python
+target Python {
+  tracing: true,
+  files: ["rclpy_bridge.py"]
+}
 
 import ArmController from "ArmController.lf"
+import LeaderFollowerCoordinator from "Coordinator.lf"
+import SampleSkewProbe from "Instrumentation.lf"
 
-main reactor TwoArmController(left_robot_name="left", right_robot_name="right") {
-  left = new ArmController(robot_name=left_robot_name)
-  right = new ArmController(robot_name=right_robot_name)
+main reactor TwoArmController(
+    left_robot_name="left",
+    right_robot_name="right",
+    leader_is_left=True,
+    period = 100 ms,
+    verbose=False) {
+  # An arm is passive if arm_is_a == leader_is_a.
+  leftArmController = new ArmController(
+      robot_name=left_robot_name, period=period, verbose=verbose,
+      arm_is_a=True, leader_is_a=leader_is_left)
+  rightArmController = new ArmController(
+      robot_name=right_robot_name, period=period, verbose=verbose,
+      arm_is_a=False, leader_is_a=leader_is_left)
+  coordinator = new LeaderFollowerCoordinator(leader_is_a=leader_is_left)
+  skew_probe = new SampleSkewProbe(label_a=left_robot_name, label_b=right_robot_name)
+
+  leftArmController.joint_position -> coordinator.position_a
+  rightArmController.joint_position -> coordinator.position_b
+  coordinator.goal_a -> leftArmController.sensor_goal
+  coordinator.goal_b -> rightArmController.sensor_goal
+  leftArmController.sample_meta -> skew_probe.meta_a
+  rightArmController.sample_meta -> skew_probe.meta_b
 
   reaction(startup) {=
-    print("*** Two-arm vx300s control loop starting. Ctrl+C to quit.")
+    leader = self.left_robot_name if self.leader_is_left else self.right_robot_name
+    follower = self.right_robot_name if self.leader_is_left else self.left_robot_name
+    print(f"*** Two-arm vx300s leader-follower control loop starting: "
+          f"leader={leader}, follower={follower}. Ctrl+C to quit.")
   =}
 }
