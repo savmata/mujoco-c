@@ -39,6 +39,17 @@ accepts messages with no velocity array and normalizes namespaced joint names
 such as `left/waist`. Each read also returns the sample's `seq`, `header.stamp`
 and receive time.
 
+## Virtual Object Controller
+
+We want to have a virtual object that moves inside the robotic arms world space and publishes its position to a ROS2 topic. This should represent another robotic worker in the same workspace, which the robotic arm is tasked to follow (if its possible and not outside of the robotic arms reach).
+
+The published position of the virtual object can then be subscribed to by the rclpy_bridge and used to generate motion goals for the robotic arm to follow. Another high level coordinator needs to be added for generating the motion goals based on absolute positions in the coordinate system of the robotic arm. Since the leader-follower controller only works with joint positions (since its purpose is to accurately mimic the leaders motion), this coordinator cannot simply be applied to this use case. 
+
+TODO: 
+- Add a high level coordinator that generates motion goals for the robotic arm based on the virtual objects position in the robotic arms world space. This coordinator should be able to generate motion goals for the robotic arm to follow the virtual object, while also considering the robotic arms reach.
+- Add to the rlcpy_bridge the ability to subscribe to the virtual objects position and forward it to the high level coordinator for motion goal generation.
+- Implement a trajectory for the virtual object as described in the `virtual_object.py` file. The trajectory should be adjustable by inputting a start location, end location and total travel time. The virtual object should then move along the generated trajectory and publish its position to the ROS2 topic.
+
 ## Useful Commands
 
 For manually sending motion goals to a robot arm via ros2 topics (adjust the name parameter and the path in the ros2 call to the corresponding arm name):
