@@ -41,14 +41,37 @@ and receive time.
 
 ## Virtual Object Controller
 
-We want to have a virtual object that moves inside the robotic arms world space and publishes its position to a ROS2 topic. This should represent another robotic worker in the same workspace, which the robotic arm is tasked to follow (if its possible and not outside of the robotic arms reach).
+The virtual object publishes `geometry_msgs/Point` samples on
+`/virtual_object/position`. Its coordinates must be expressed in the arms
+`base_link` frame. The follower's bridge uses the Interbotix vx300s kinematic
+model and live joint limits to solve each point; reachable solutions are fed
+through the existing GoalMux and per-joint Pathplanner stack. Unreachable
+targets are reported and not commanded. The point target uses the
+Interbotix default orientation (zero roll/pitch and yaw facing the target).
 
-The published position of the virtual object can then be subscribed to by the rclpy_bridge and used to generate motion goals for the robotic arm to follow. Another high level coordinator needs to be added for generating the motion goals based on absolute positions in the coordinate system of the robotic arm. Since the leader-follower controller only works with joint positions (since its purpose is to accurately mimic the leaders motion), this coordinator cannot simply be applied to this use case. 
+Build and run the follower (with the Interbotix driver already running):
 
-TODO: 
-- Add a high level coordinator that generates motion goals for the robotic arm based on the virtual objects position in the robotic arms world space. This coordinator should be able to generate motion goals for the robotic arm to follow the virtual object, while also considering the robotic arms reach.
-- Add to the rlcpy_bridge the ability to subscribe to the virtual objects position and forward it to the high level coordinator for motion goal generation.
-- Implement a trajectory for the virtual object as described in the `virtual_object.py` file. The trajectory should be adjustable by inputting a start location, end location and total travel time. The virtual object should then move along the generated trajectory and publish its position to the ROS2 topic.
+```sh
+lfc VirtualObjectFollowerController.lf -o gen
+python3 gen/src-gen/VirtualObjectFollowerController/VirtualObjectFollowerController.py
+```
+
+In another sourced ROS2 shell, start the linear virtual object trajectory:
+
+```sh
+python3 virtual_object.py --ros-args \
+  -p start_x:=0.5 -p start_y:=0.0 -p start_z:=0.5 \
+  -p end_x:=0.5 -p end_y:=0.3 -p end_z:=0.5 \
+  -p travel_time:=10.0
+```
+
+The start and end coordinates are in meters. The object interpolates linearly
+over `travel_time` seconds and holds/publishes the end point afterward. The
+defaults are a 10-second move from `(0.5, 0.0, 0.5)` to `(0.5, 0.3, 0.5)`.
+Set `-p repeat:=true` to restart at the start point after each travel interval;
+`repeat` defaults to `false`.
+
+For visualization in Rviz add a marker to the scene and set the topic to `/virtual_object/marker`.
 
 ## Useful Commands
 

@@ -81,9 +81,9 @@ reactor Pathplanner(
           self.settle_count += 1
         else:
           self.settle_count = 0
-        print(f"[Pathplanner {self.label}] goal={self.current_goal:.3f} "
-              f"actual_pos={self.last_actual_position:.3f} "
-              f"settle={self.settle_count}/{self.settle_periods}")
+        #print(f"[Pathplanner {self.label}] goal={self.current_goal:.3f} "
+        #      f"actual_pos={self.last_actual_position:.3f} "
+        #      f"settle={self.settle_count}/{self.settle_periods}")
         if self.settle_count >= self.settle_periods:
           self.goal_reached = True
           reached.set(True)

@@ -58,6 +58,7 @@ preamble {=
       "LF_RCLPY_BRIDGE",
       os.path.join(os.path.dirname(os.path.abspath(__file__)), "rclpy_bridge.py"))
   _BRIDGE_TIMEOUT_S = float(os.environ.get("LF_RCLPY_BRIDGE_TIMEOUT", "1.0"))
+  _IK_TIMEOUT_S = float(os.environ.get("LF_RCLPY_IK_TIMEOUT", "5.0"))
 
   # Tracepoint helpers. The Python user-tracepoint API exists only in newer LF
   # releases (tested with 0.13.0): without it, or with tracing disabled, the
@@ -81,14 +82,16 @@ preamble {=
       raise RuntimeError(f"rclpy bridge exited during startup (code {proc.poll()})")
     return bool(json.loads(line).get("ready"))
 
-  def _bridge_call(proc, payload):
+  def _bridge_call(proc, payload, timeout_s=None):
     if proc.poll() is not None:
       raise RuntimeError(f"rclpy bridge exited (code {proc.returncode})")
     proc.stdin.write(json.dumps(payload) + "\n")
     proc.stdin.flush()
-    ready, _, _ = select.select([proc.stdout], [], [], _BRIDGE_TIMEOUT_S)
+    if timeout_s is None:
+      timeout_s = _BRIDGE_TIMEOUT_S
+    ready, _, _ = select.select([proc.stdout], [], [], timeout_s)
     if not ready:
-      raise TimeoutError(f"no answer from rclpy bridge within {_BRIDGE_TIMEOUT_S} s")
+      raise TimeoutError(f"no answer from rclpy bridge within {timeout_s} s")
     line = proc.stdout.readline()
     if not line:
       raise RuntimeError("rclpy bridge closed its stdout")
@@ -106,6 +109,10 @@ reactor RealRobotROS2(
   input restart          # bool: trigger a homing/reset sequence
   input read_state        # bool: pull the latest joint_states + publish output
   input[6] command        # commanded position (rad) per joint, bank order below
+  input[3] cartesian_goal  # xyz target in the robot base frame
+
+  output[3] virtual_object_position  # newest /virtual_object/position sample
+  output[6] ik_goal                   # joint-space solution for the control stack
 
   output[6] joint_position      # last known position (rad) per joint
   output[6] joint_velocity      # last known velocity (rad/s) per joint
@@ -119,14 +126,18 @@ reactor RealRobotROS2(
   state failed             # bridge failure seen; stop talking to it
   state passive            # True => never publish commands
   state last_cmd           # last 6 commanded positions; None until known
+  state last_position      # latest measured six joint positions
   state last_seq           # seq of the previous read, to flag stale samples
+  state last_virtual_object_seq
 
   reaction(startup) {=
     self.passive = (self.leader_is_a == self.arm_is_a)
     self.ready = False
     self.failed = False
     self.last_cmd = [None] * 6
+    self.last_position = [None] * 6
     self.last_seq = None
+    self.last_virtual_object_seq = None
 
     # Tracepoint handles (0 when tracing is disabled, which makes the
     # tracepoint calls no-ops).
@@ -150,7 +161,7 @@ reactor RealRobotROS2(
     print("[RealRobotROS2] restart requested (not yet implemented).")
   =}
 
-  reaction(read_state) -> joint_position, joint_velocity, sample_meta {=
+  reaction(read_state) -> joint_position, joint_velocity, sample_meta, virtual_object_position {=
     if self.failed or not read_state.value:
       return
     try:
@@ -175,6 +186,7 @@ reactor RealRobotROS2(
     for i in range(6):
       if resp["pos"][i] is not None:
         joint_position[i].set(resp["pos"][i])
+        self.last_position[i] = resp["pos"][i]
         if self.last_cmd[i] is None:
           self.last_cmd[i] = resp["pos"][i]
       if resp["vel"][i] is not None:
@@ -185,6 +197,14 @@ reactor RealRobotROS2(
     self.last_seq = resp.get("seq")
     sample_meta.set(meta)
 
+    virtual_position = resp.get("virtual_position")
+    virtual_seq = resp.get("virtual_seq")
+    if (virtual_position is not None
+        and virtual_seq != self.last_virtual_object_seq):
+      for i, value in enumerate(virtual_position):
+        virtual_object_position[i].set(value)
+      self.last_virtual_object_seq = virtual_seq
+
     _tp_value(self, self.tp["read_rtt_ns"], read_rtt_ns)
     _tp_value(self, self.tp["bridge_handle_ns"], resp["handle_ns"])
     _tp_value(self, self.tp["sample_seq"], resp["seq"])
@@ -194,6 +214,38 @@ reactor RealRobotROS2(
       if resp.get("recv_ns") is not None:
         _tp_value(self, self.tp["age_at_bridge_ns"],
                                    resp["recv_ns"] - resp["stamp_ns"])
+  =}
+
+  reaction(cartesian_goal) -> ik_goal {=
+    if self.failed or not self.ready:
+      return
+    if any(not port.is_present for port in cartesian_goal):
+      return
+    if any(position is None for position in self.last_position):
+      print("[RealRobotROS2] Cannot solve Cartesian goal before all six joint "
+            "positions have been received.", file=sys.stderr)
+      return
+    try:
+      resp = _bridge_call(self.proc, {
+          "op": "solve_ik",
+          "position": [port.value for port in cartesian_goal],
+          "seed": self.last_position,
+      }, timeout_s=_IK_TIMEOUT_S)
+    except Exception as e:
+      self.failed = True
+      print(f"[RealRobotROS2] '{self.robot_name}' bridge failure: {e!r}. Stopping.",
+            file=sys.stderr)
+      request_stop()
+      return
+
+    if not resp.get("reachable", False):
+      print(f"[RealRobotROS2] Ignoring unreachable virtual-object target "
+            f"{[port.value for port in cartesian_goal]}: {resp.get('reason')}",
+            file=sys.stderr)
+      return
+    # The joint goals are set in the bridges canonical order, which matches the vx300s "arm" group order.
+    for i, value in enumerate(resp["joint_goal"]):
+      ik_goal[i].set(value)
   =}
 
   reaction(command) {=

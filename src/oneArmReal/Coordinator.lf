@@ -88,3 +88,23 @@ reactor LeaderFollowerCoordinator(leader_is_a=True) {
         goal_a[i].set(port.value)
   =}
 }
+/*
+* Forwards a virtual objects position to the arms ROS2 bridge.
+*
+* The position is x, y, z in the arms base frame, published on
+* `/virtual_object/position` as a geometry_msgs/Point by virtual_object.py.
+*
+* The bridge uses Interbotix IK to turn reachable points into six joint goals.
+* Those goals still pass through GoalMux and the per-joint Pathplanner stack.
+*/
+reactor VirtualObjectFollowerCoordinator {
+  input[3] virtual_object_position
+  output[3] goal
+
+  reaction(virtual_object_position) -> goal {=
+    if any(not port.is_present for port in virtual_object_position):
+      return
+    for i, port in enumerate(virtual_object_position):
+      goal[i].set(port.value)
+  =}
+}

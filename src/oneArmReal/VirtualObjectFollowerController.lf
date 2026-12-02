@@ -1,0 +1,27 @@
+/*
+* Follows Cartesian points published by virtual_object.py.
+* 
+* Uses the same underlying control stack as the other single arm based coordinator.
+*/
+target Python {
+  files: ["rclpy_bridge.py"]
+}
+
+import ArmController from "ArmController.lf"
+import VirtualObjectFollowerCoordinator from "Coordinator.lf"
+
+main reactor VirtualObjectFollowerController(
+    robot_name="vx300s",
+    period = 100 ms,
+    verbose=False) {
+  arm = new ArmController(robot_name=robot_name, period=period, verbose=verbose)
+  coordinator = new VirtualObjectFollowerCoordinator()
+
+  arm.virtual_object_position -> coordinator.virtual_object_position
+  coordinator.goal -> arm.cartesian_goal
+
+  reaction(startup) {=
+    print("*** Virtual-object follower started for "
+          f"'{self.robot_name}'. Ctrl+C to quit.")
+  =}
+}
